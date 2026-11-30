@@ -82,12 +82,12 @@ defmodule Membrane.H26x.UnusableNALusTest do
     received_access_units(pipeline)
   end
 
-  defp received_access_units(pipeline) do
+  defp received_access_units(pipeline, acc \\ []) do
     receive do
       {Testing.Pipeline, ^pipeline, {:handle_child_notification, {{:buffer, buffer}, :sink}}} ->
-        [buffer.payload | received_access_units(pipeline)]
+        received_access_units(pipeline, [buffer.payload | acc])
     after
-      0 -> []
+      0 -> Enum.reverse(acc)
     end
   end
 
