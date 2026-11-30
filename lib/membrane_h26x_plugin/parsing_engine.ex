@@ -100,9 +100,9 @@ defmodule Membrane.H26x.ParsingEngine do
   @type infer_dts_from_pts :: boolean()
 
   @typedoc """
-  Determines what happens to an access unit with a VCL NALu that failed to parse:
-  with `:drop_nalu` only that NALu is left out and the rest of the access unit is
-  returned, with `:drop_access_unit` the whole access unit is dropped.
+  What to do when a VCL NALu fails to parse:
+  * `:drop_nalu` - drop just that NALu and return the rest of its access unit.
+  * `:drop_access_unit` - drop the whole access unit.
   """
   @type damaged_slice_policy :: :drop_nalu | :drop_access_unit
 
