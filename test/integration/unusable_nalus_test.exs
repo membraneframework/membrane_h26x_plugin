@@ -1,7 +1,7 @@
 defmodule Membrane.H26x.UnusableNALusTest do
   @moduledoc false
 
-  # Not async: a captured log also holds the lines of tests that run at the same time.
+  # with_log/1 also catches logs of tests running in parallel, so this can't be async
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
