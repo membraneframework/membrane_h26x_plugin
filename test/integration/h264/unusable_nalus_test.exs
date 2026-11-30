@@ -108,13 +108,13 @@ defmodule Membrane.H264.UnusableNALusTest do
       refute log =~ "Dropping an access unit containing NALus that failed to parse"
     end
 
-    test "has its access unit dropped when skip_damaged_access_units is true",
+    test "has its access unit dropped when damaged_slice_policy is :drop_access_unit",
          %{access_units: access_units} do
       {head, tail} = Enum.split(nalus(), 20)
 
       {parsed, log} =
         with_log(fn ->
-          parse(head ++ [<<0x41>>] ++ tail, skip_damaged_access_units: true)
+          parse(head ++ [<<0x41>>] ++ tail, damaged_slice_policy: :drop_access_unit)
         end)
 
       assert parsed == access_units

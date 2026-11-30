@@ -83,15 +83,17 @@ defmodule Membrane.H265.Parser do
                 Defaults to true.
                 """
               ],
-              skip_damaged_access_units: [
-                spec: boolean(),
-                default: false,
+              damaged_slice_policy: [
+                spec: :drop_nalu | :drop_access_unit,
+                default: :drop_nalu,
                 description: """
                 Determines what happens to an access unit with a slice that cannot be parsed.
 
-                If `false`, only that slice is dropped and the rest of the access unit
+                If `:drop_nalu`, only that slice is dropped and the rest of the access unit
                 is sent, so a decoder may show a damaged frame.
-                If `true`, the whole access unit is dropped, so the frame is skipped.
+                If `:drop_access_unit`, the whole access unit is dropped, so the frame is skipped.
+
+                An access unit that is left with no slice is dropped in both cases.
                 """
               ],
               repeat_parameter_sets: [
@@ -204,7 +206,7 @@ defmodule Membrane.H265.Parser do
         output_alignment: opts.output_alignment,
         skip_until_keyframe: opts.skip_until_keyframe,
         repeat_parameter_sets: opts.repeat_parameter_sets,
-        skip_damaged_access_units: opts.skip_damaged_access_units,
+        damaged_slice_policy: opts.damaged_slice_policy,
         initial_parameter_sets: opts.vpss ++ opts.spss ++ opts.ppss
       )
 
