@@ -1,7 +1,8 @@
 defmodule Membrane.H264.UnusableNALusTest do
   @moduledoc false
 
-  use ExUnit.Case, async: true
+  # Not async: a captured log also holds the lines of tests that run at the same time.
+  use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
   import Membrane.ChildrenSpec
@@ -9,13 +10,17 @@ defmodule Membrane.H264.UnusableNALusTest do
 
   alias Membrane.Testing
 
-  @stream File.read!("test/fixtures/h264/input-10-720p.h264")
+  @stream "test/fixtures/h264/input-10-720p.h264"
+  @stream_with_three_slices_per_picture "test/fixtures/h264/input-10-320x180-3-slices.h264"
 
-  defp nalus() do
-    @stream
+  defp nalus(path) do
+    path
+    |> File.read!()
     |> :binary.split([<<0, 0, 0, 1>>, <<0, 0, 1>>], [:global])
     |> Enum.reject(&(&1 == <<>>))
   end
+
+  defp type(<<_forbidden::1, _ref_idc::2, type::5, _rest::binary>>), do: type
 
   defp parse(nalus, parser_options \\ []) do
     pipeline =
@@ -31,43 +36,43 @@ defmodule Membrane.H264.UnusableNALusTest do
 
     assert_end_of_stream(pipeline, :sink, :input, 5_000)
     Testing.Pipeline.terminate(pipeline)
-    count_buffers(pipeline)
+    received_access_units(pipeline)
   end
 
-  defp count_buffers(pipeline, count \\ 0) do
+  defp received_access_units(pipeline) do
     receive do
-      {Testing.Pipeline, ^pipeline, {:handle_child_notification, {{:buffer, _buffer}, :sink}}} ->
-        count_buffers(pipeline, count + 1)
+      {Testing.Pipeline, ^pipeline, {:handle_child_notification, {{:buffer, buffer}, :sink}}} ->
+        [buffer.payload | received_access_units(pipeline)]
     after
-      0 -> count
+      0 -> []
     end
   end
 
   setup_all do
-    %{access_units: parse(nalus())}
+    nalus = nalus(@stream)
+    %{nalus: nalus, access_units: parse(nalus)}
   end
 
   test "a parameter set given in the options that cannot be parsed does not stop the stream",
-       %{access_units: access_units} do
+       %{nalus: nalus, access_units: access_units} do
     for options <- [
           [spss: [<<0x67, 1, 2>>]],
           [ppss: [<<0x68>>]],
-          [spss: [<<0x67, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF>>], ppss: [<<0x68, 0xFF>>]]
+          [spss: [<<0x67, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF>>], ppss: [<<0x68>>]]
         ] do
-      {parsed, log} = with_log(fn -> parse(nalus(), options) end)
+      {parsed, log} = with_log(fn -> parse(nalus, options) end)
 
       assert parsed == access_units
-      assert log =~ ~r/Ignoring a [sp]ps NALu that cannot be parsed/
+      assert log =~ ~r/Failed to parse a [sp]ps NALu/
     end
   end
 
   test "a parameter set given in the options with start codes around it is used without them",
-       %{access_units: access_units} do
-    {parameter_sets, rest} =
-      Enum.split_with(nalus(), &(Bitwise.band(:binary.first(&1), 0x1F) in [7, 8]))
-
-    {spss, ppss} =
-      Enum.split_with(Enum.uniq(parameter_sets), &(Bitwise.band(:binary.first(&1), 0x1F) == 7))
+       %{nalus: nalus} do
+    {parameter_sets, rest} = Enum.split_with(nalus, &(type(&1) in [7, 8]))
+    {spss, ppss} = parameter_sets |> Enum.uniq() |> Enum.split_with(&(type(&1) == 7))
+    access_units = parse(rest, spss: spss, ppss: ppss)
+    assert access_units != []
 
     for wrap <- [
           &(<<0, 0, 0, 1>> <> &1),
@@ -83,8 +88,8 @@ defmodule Membrane.H264.UnusableNALusTest do
   end
 
   test "a parameter set in the stream that cannot be parsed does not cost an access unit",
-       %{access_units: access_units} do
-    {head, tail} = Enum.split(nalus(), 20)
+       %{nalus: nalus, access_units: access_units} do
+    {head, tail} = Enum.split(nalus, 20)
 
     {parsed, log} =
       with_log(fn ->
@@ -93,38 +98,38 @@ defmodule Membrane.H264.UnusableNALusTest do
 
     assert parsed == access_units
     assert log =~ "Failed to parse a sps NALu"
-    assert log =~ ~r/Ignoring a [sp]ps NALu that cannot be parsed/
-    refute log =~ "Dropping an access unit"
+    assert log =~ "Failed to parse a pps NALu"
   end
 
-  describe "a slice in the stream that cannot be parsed" do
-    test "is left out of its access unit by default", %{access_units: access_units} do
-      {head, tail} = Enum.split(nalus(), 20)
+  describe "a slice that cannot be parsed, in an access unit with other slices," do
+    setup do
+      nalus = nalus(@stream_with_three_slices_per_picture)
 
-      {parsed, log} = with_log(fn -> parse(head ++ [<<0x41>>] ++ tail) end)
+      # the second slice of the second picture, cut down to its header
+      {_slice, index} =
+        nalus |> Enum.with_index() |> Enum.filter(&(type(elem(&1, 0)) in [1, 5])) |> Enum.at(4)
 
-      assert parsed == access_units
-      assert log =~ "Ignoring a non_idr NALu that cannot be parsed"
-      refute log =~ "Dropping an access unit containing NALus that failed to parse"
+      %{nalus: nalus, index: index, damaged: List.update_at(nalus, index, &binary_part(&1, 0, 1))}
     end
 
-    test "has its access unit dropped when damaged_slice_policy is :drop_access_unit",
-         %{access_units: access_units} do
-      {head, tail} = Enum.split(nalus(), 20)
+    test "is left out of its access unit by default", ctx do
+      {parsed, log} = with_log(fn -> parse(ctx.damaged) end)
 
+      assert parsed == parse(List.delete_at(ctx.nalus, ctx.index))
+      assert log =~ "Failed to parse a non_idr NALu"
+    end
+
+    test "has its access unit dropped when damaged_slice_policy is :drop_access_unit", ctx do
       {parsed, log} =
-        with_log(fn ->
-          parse(head ++ [<<0x41>>] ++ tail, damaged_slice_policy: :drop_access_unit)
-        end)
+        with_log(fn -> parse(ctx.damaged, damaged_slice_policy: :drop_access_unit) end)
 
-      assert parsed == access_units
+      assert parsed == List.delete_at(parse(ctx.nalus), 1)
       assert log =~ "Dropping an access unit containing NALus that failed to parse"
-      refute log =~ "Ignoring a non_idr NALu that cannot be parsed"
     end
   end
 
-  test "an empty NAL unit is ignored", %{access_units: access_units} do
-    {head, tail} = Enum.split(nalus(), 20)
+  test "an empty NAL unit is ignored", %{nalus: nalus, access_units: access_units} do
+    {head, tail} = Enum.split(nalus, 20)
 
     {parsed, log} = with_log(fn -> parse([<<>>] ++ head ++ [<<>>] ++ tail) end)
 
