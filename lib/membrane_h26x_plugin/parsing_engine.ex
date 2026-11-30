@@ -100,7 +100,7 @@ defmodule Membrane.H26x.ParsingEngine do
   @type infer_dts_from_pts :: boolean()
 
   @typedoc """
-  What to do when a VCL NALu fails to parse:
+  Determines what to do when a VCL NALu fails to parse:
   * `:drop_nalu` - drop just that NALu and return the rest of its access unit.
   * `:drop_access_unit` - drop the whole access unit.
   """
