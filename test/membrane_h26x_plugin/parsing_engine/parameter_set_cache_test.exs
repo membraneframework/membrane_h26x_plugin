@@ -54,6 +54,24 @@ defmodule Membrane.H26x.ParsingEngine.ParameterSetCacheTest do
                cache.active_sets
     end
 
+    test "an SPS put after a PPS is placed before it" do
+      cache = ParameterSetCache.put(new_cache(), [pps(0, <<1>>)])
+      cache = ParameterSetCache.put(cache, [sps(0, <<7>>)])
+
+      assert [%NALu{type: :sps}, %NALu{type: :pps}] = cache.active_sets
+
+      assert {[%NALu{type: :sps}, %NALu{type: :pps}], _cache} =
+               ParameterSetCache.take(cache, false)
+    end
+
+    test "parameter sets interleaved in a single access unit are grouped by type" do
+      cache =
+        ParameterSetCache.put(new_cache(), [sps(0, <<7>>), pps(0, <<1>>), sps(1, <<8>>)])
+
+      assert {[%NALu{payload: <<7>>}, %NALu{payload: <<8>>}, %NALu{payload: <<1>>}], _cache} =
+               ParameterSetCache.take(cache, false)
+    end
+
     test "NALus other than parameter sets are ignored" do
       idr = nalu(:idr, %{}, <<5>>)
       cache = ParameterSetCache.put(new_cache(), [sps(0, <<7>>), idr])

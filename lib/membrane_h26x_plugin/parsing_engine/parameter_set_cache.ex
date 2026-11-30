@@ -4,8 +4,9 @@ defmodule Membrane.H26x.ParsingEngine.ParameterSetCache do
   # Tracks the parameter set NALus (VPS/SPS/PPS) of a stream, keyed by their type
   # and id, and decides which of them should be attached to an access unit. A
   # parameter set redefined under an already used id replaces the cached one, so
-  # the cache always holds only the currently active set per id, in the order in
-  # which the ids first appeared.
+  # the cache always holds only the currently active set per id. The sets are kept
+  # in the VPS, SPS, PPS order, so that none precedes the one it refers to, and
+  # within a type in the order in which the ids first appeared.
   #
   # `take/2` returns the parameter sets to attach to the next output access unit:
   # the ones put since the previous call, or all the active ones for a keyframe
@@ -74,9 +75,13 @@ defmodule Membrane.H26x.ParsingEngine.ParameterSetCache do
 
   defp upsert(parameter_sets, new_ps) do
     case Enum.find_index(parameter_sets, &(parameter_set_id(&1) == parameter_set_id(new_ps))) do
-      nil -> parameter_sets ++ [new_ps]
+      nil -> Enum.sort_by(parameter_sets ++ [new_ps], &type_order/1)
       index -> List.replace_at(parameter_sets, index, new_ps)
     end
+  end
+
+  defp type_order(nalu) do
+    Enum.find_index(@parameter_set_types, &(&1 == nalu.type))
   end
 
   defp parameter_set_id(%NALu{type: type, parsed_fields: fields}) do
