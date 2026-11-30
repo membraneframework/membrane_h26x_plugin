@@ -91,18 +91,23 @@ defmodule Membrane.H26x.UnusableNALusTest do
     end
   end
 
-  defp damage_slice(codec) do
+  defp slice_indexes(codec, nalus) do
+    nalus
+    |> Enum.with_index()
+    |> Enum.filter(fn {nalu, _index} -> nalu_type(codec, nalu) in codec.slice_types end)
+    |> Enum.map(fn {_nalu, index} -> index end)
+  end
+
+  defp header_only(codec, nalu), do: binary_part(nalu, 0, codec.nalu_header_size)
+
+  defp damage_second_slice_of_second_picture(codec) do
     nalus = nalus(codec.stream_with_three_slices_per_picture)
 
-    # the second slice of the second picture, cut down to its header
-    {_slice, index} =
-      nalus
-      |> Enum.with_index()
-      |> Enum.filter(&(nalu_type(codec, elem(&1, 0)) in codec.slice_types))
-      |> Enum.at(4)
+    [_first_picture, [_first_slice, second_slice, _third_slice] | _other_pictures] =
+      codec |> slice_indexes(nalus) |> Enum.chunk_every(3)
 
-    damaged = List.update_at(nalus, index, &binary_part(&1, 0, codec.nalu_header_size))
-    %{nalus: nalus, index: index, damaged: damaged}
+    damaged = List.update_at(nalus, second_slice, &header_only(codec, &1))
+    %{nalus: nalus, damaged_slice_index: second_slice, damaged: damaged}
   end
 
   setup %{codec: codec} do
@@ -175,7 +180,8 @@ defmodule Membrane.H26x.UnusableNALusTest do
 
       test "a slice that cannot be parsed is left out of its access unit by default",
            %{codec: codec} do
-        %{nalus: nalus, index: index, damaged: damaged} = damage_slice(codec)
+        %{nalus: nalus, damaged_slice_index: index, damaged: damaged} =
+          damage_second_slice_of_second_picture(codec)
 
         {parsed, log} = with_log(fn -> parse(codec, damaged) end)
 
@@ -186,12 +192,13 @@ defmodule Membrane.H26x.UnusableNALusTest do
       test "a slice that cannot be parsed has its access unit dropped " <>
              "when damaged_slice_policy is :drop_access_unit",
            %{codec: codec} do
-        %{nalus: nalus, damaged: damaged} = damage_slice(codec)
+        %{nalus: nalus, damaged: damaged} = damage_second_slice_of_second_picture(codec)
 
         {parsed, log} =
           with_log(fn -> parse(codec, damaged, damaged_slice_policy: :drop_access_unit) end)
 
-        assert parsed == List.delete_at(parse(codec, nalus), 1)
+        [first_picture, _second_picture | other_pictures] = parse(codec, nalus)
+        assert parsed == [first_picture | other_pictures]
         assert log =~ "Dropping an access unit containing NALus that failed to parse"
       end
 
