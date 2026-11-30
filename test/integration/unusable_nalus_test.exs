@@ -10,6 +10,9 @@ defmodule Membrane.H26x.UnusableNALusTest do
 
   alias Membrane.Testing
 
+  @start_code <<0, 0, 0, 1>>
+  @short_start_code <<0, 0, 1>>
+
   @codecs [
     %{
       parser: Membrane.H264.Parser,
@@ -17,10 +20,10 @@ defmodule Membrane.H26x.UnusableNALusTest do
       stream: "test/fixtures/h264/input-10-720p.h264",
       stream_with_three_slices_per_picture: "test/fixtures/h264/input-10-320x180-3-slices.h264",
       nalu_header_size: 1,
-      slice_types: [1, 5],
+      slice_nalu_types: [1, 5],
       parameter_sets: [
-        %{name: "sps", option: :spss, type: 7, unparsable: [<<0x67, 1, 2>>]},
-        %{name: "pps", option: :ppss, type: 8, unparsable: [<<0x68>>]}
+        %{name: "sps", option: :spss, nalu_type: 7},
+        %{name: "pps", option: :ppss, nalu_type: 8}
       ]
     },
     %{
@@ -29,21 +32,11 @@ defmodule Membrane.H26x.UnusableNALusTest do
       stream: "test/fixtures/h265/input-10-1920x1080.h265",
       stream_with_three_slices_per_picture: "test/fixtures/h265/input-8-2K.h265",
       nalu_header_size: 2,
-      slice_types: 0..31,
+      slice_nalu_types: 0..31,
       parameter_sets: [
-        %{
-          name: "vps",
-          option: :vpss,
-          type: 32,
-          unparsable: [<<0x40, 0x01, 1, 2>>, <<0x40, 0x01>>]
-        },
-        %{
-          name: "sps",
-          option: :spss,
-          type: 33,
-          unparsable: [<<0x42, 0x01, 1, 2>>, <<0x42, 0x01>>]
-        },
-        %{name: "pps", option: :ppss, type: 34, unparsable: [<<0x44, 0x01>>]}
+        %{name: "vps", option: :vpss, nalu_type: 32},
+        %{name: "sps", option: :spss, nalu_type: 33},
+        %{name: "pps", option: :ppss, nalu_type: 34}
       ]
     }
   ]
@@ -51,7 +44,7 @@ defmodule Membrane.H26x.UnusableNALusTest do
   defp nalus(path) do
     path
     |> File.read!()
-    |> :binary.split([<<0, 0, 0, 1>>, <<0, 0, 1>>], [:global])
+    |> :binary.split([@start_code, @short_start_code], [:global])
     |> Enum.reject(&(&1 == <<>>))
   end
 
@@ -70,7 +63,7 @@ defmodule Membrane.H26x.UnusableNALusTest do
       Testing.Pipeline.start_link_supervised!(
         spec:
           child(:source, %Testing.Source{
-            output: Enum.map(nalus, &(<<0, 0, 0, 1>> <> &1)),
+            output: Enum.map(nalus, &(@start_code <> &1)),
             stream_format: codec.stream_format
           })
           |> child(:parser, struct!(codec.parser, parser_options))
@@ -91,14 +84,41 @@ defmodule Membrane.H26x.UnusableNALusTest do
     end
   end
 
+  defp header_only(codec, nalu), do: binary_part(nalu, 0, codec.nalu_header_size)
+
+  defp parameter_set?(codec, nalu) do
+    nalu_type(codec, nalu) in Enum.map(codec.parameter_sets, & &1.nalu_type)
+  end
+
+  defp parameter_sets_as_parser_options(codec, nalus) do
+    Enum.map(codec.parameter_sets, fn %{option: option, nalu_type: type} ->
+      {option, nalus |> Enum.filter(&(nalu_type(codec, &1) == type)) |> Enum.uniq()}
+    end)
+  end
+
+  defp update_parameter_sets(parser_options, fun) do
+    Enum.map(parser_options, fn {option, parameter_sets} ->
+      {option, Enum.map(parameter_sets, fun)}
+    end)
+  end
+
+  defp unparsable_parameter_sets_as_parser_options(codec, nalus) do
+    codec
+    |> parameter_sets_as_parser_options(nalus)
+    |> update_parameter_sets(&header_only(codec, &1))
+  end
+
+  defp insert_in_the_middle(nalus, inserted_nalus) do
+    {first_half, second_half} = Enum.split(nalus, div(length(nalus), 2))
+    first_half ++ inserted_nalus ++ second_half
+  end
+
   defp slice_indexes(codec, nalus) do
     nalus
     |> Enum.with_index()
-    |> Enum.filter(fn {nalu, _index} -> nalu_type(codec, nalu) in codec.slice_types end)
+    |> Enum.filter(fn {nalu, _index} -> nalu_type(codec, nalu) in codec.slice_nalu_types end)
     |> Enum.map(fn {_nalu, index} -> index end)
   end
-
-  defp header_only(codec, nalu), do: binary_part(nalu, 0, codec.nalu_header_size)
 
   defp damage_second_slice_of_second_picture(codec) do
     nalus = nalus(codec.stream_with_three_slices_per_picture)
@@ -109,6 +129,8 @@ defmodule Membrane.H26x.UnusableNALusTest do
     damaged = List.update_at(nalus, second_slice, &header_only(codec, &1))
     %{nalus: nalus, damaged_slice_index: second_slice, damaged: damaged}
   end
+
+  defp occurrences(log, message), do: length(String.split(log, message)) - 1
 
   setup %{codec: codec} do
     nalus = nalus(codec.stream)
@@ -121,10 +143,11 @@ defmodule Membrane.H26x.UnusableNALusTest do
 
       test "a parameter set given in the options that cannot be parsed does not stop the stream",
            %{codec: codec, nalus: nalus, access_units: access_units} do
-        all = Enum.map(codec.parameter_sets, &{&1.option, &1.unparsable})
+        all_unparsable = unparsable_parameter_sets_as_parser_options(codec, nalus)
+        each_kind_alone = Enum.map(all_unparsable, fn option -> [option] end)
 
-        Enum.each([all | Enum.map(all, &[&1])], fn options ->
-          {parsed, log} = with_log(fn -> parse(codec, nalus, options) end)
+        Enum.each([all_unparsable | each_kind_alone], fn parser_options ->
+          {parsed, log} = with_log(fn -> parse(codec, nalus, parser_options) end)
 
           assert parsed == access_units
           assert log =~ ~r/Failed to parse a [vsp]ps NALu/
@@ -133,27 +156,21 @@ defmodule Membrane.H26x.UnusableNALusTest do
 
       test "a parameter set given in the options with start codes around it is used without them",
            %{codec: codec, nalus: nalus} do
-        types = Enum.map(codec.parameter_sets, & &1.type)
-        {parameter_sets, rest} = Enum.split_with(nalus, &(nalu_type(codec, &1) in types))
+        {parameter_sets, other_nalus} = Enum.split_with(nalus, &parameter_set?(codec, &1))
+        parser_options = parameter_sets_as_parser_options(codec, parameter_sets)
 
-        options =
-          Enum.map(codec.parameter_sets, fn %{option: option, type: type} ->
-            {option,
-             parameter_sets |> Enum.filter(&(nalu_type(codec, &1) == type)) |> Enum.uniq()}
-          end)
-
-        access_units = parse(codec, rest, options)
+        access_units = parse(codec, other_nalus, parser_options)
         assert access_units != []
 
         Enum.each(
           [
-            &(<<0, 0, 0, 1>> <> &1),
-            &(&1 <> <<0, 0, 0, 1>>),
-            &(<<0, 0, 1>> <> &1 <> <<0, 0, 1>>)
+            {@start_code, <<>>},
+            {<<>>, @start_code},
+            {@short_start_code, @short_start_code}
           ],
-          fn wrap ->
-            wrapped = Enum.map(options, fn {option, sets} -> {option, Enum.map(sets, wrap)} end)
-            {parsed, log} = with_log(fn -> parse(codec, rest, wrapped) end)
+          fn {prefix, suffix} ->
+            with_start_codes = update_parameter_sets(parser_options, &(prefix <> &1 <> suffix))
+            {parsed, log} = with_log(fn -> parse(codec, other_nalus, with_start_codes) end)
 
             assert parsed == access_units
             assert log =~ "Removed an Annex B start code from a parameter set"
@@ -163,13 +180,13 @@ defmodule Membrane.H26x.UnusableNALusTest do
 
       test "a parameter set in the stream that cannot be parsed does not cost an access unit",
            %{codec: codec, nalus: nalus, access_units: access_units} do
-        {head, tail} = Enum.split(nalus, 8)
-        unparsable = Enum.flat_map(codec.parameter_sets, & &1.unparsable)
+        unparsable =
+          codec
+          |> unparsable_parameter_sets_as_parser_options(nalus)
+          |> Enum.flat_map(fn {_option, parameter_sets} -> parameter_sets end)
 
         {parsed, log} =
-          with_log(fn ->
-            parse(codec, head ++ unparsable ++ tail, skip_until_keyframe: false)
-          end)
+          with_log(fn -> parse(codec, insert_in_the_middle(nalus, unparsable)) end)
 
         assert parsed == access_units
 
@@ -204,18 +221,17 @@ defmodule Membrane.H26x.UnusableNALusTest do
 
       test "a NAL unit too short to hold a header is ignored",
            %{codec: codec, nalus: nalus, access_units: access_units} do
-        {head, tail} = Enum.split(nalus, 8)
-        too_short = binary_part(hd(nalus), 0, codec.nalu_header_size - 1)
+        empty_nalu = <<>>
+        nalu_with_incomplete_header = binary_part(hd(nalus), 0, codec.nalu_header_size - 1)
 
-        {parsed, log} = with_log(fn -> parse(codec, [<<>>] ++ head ++ [too_short] ++ tail) end)
+        {parsed, log} =
+          with_log(fn ->
+            parse(codec, [empty_nalu | insert_in_the_middle(nalus, [nalu_with_incomplete_header])])
+          end)
 
         assert parsed == access_units
-
-        assert [_first, _second, _rest] =
-                 String.split(log, "Ignoring a NALu too short to hold a header")
-
-        assert [_before, _after] =
-                 String.split(log, "Further ones will be logged at the debug level")
+        assert occurrences(log, "Ignoring a NALu too short to hold a header") == 2
+        assert occurrences(log, "Further ones will be logged at the debug level") == 1
       end
     end
   end
