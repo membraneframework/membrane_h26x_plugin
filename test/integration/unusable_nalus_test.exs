@@ -63,7 +63,7 @@ defmodule Membrane.H26x.UnusableNALusTest do
       Testing.Pipeline.start_link_supervised!(
         spec:
           child(:source, %Testing.Source{
-            output: Enum.map(nalus, &(@start_code <> &1)),
+            output: nalus |> Enum.map(&(@start_code <> &1)),
             stream_format: codec.stream_format
           })
           |> child(:parser, struct!(codec.parser, parser_options))
@@ -87,18 +87,22 @@ defmodule Membrane.H26x.UnusableNALusTest do
   defp header_only(codec, nalu), do: binary_part(nalu, 0, codec.nalu_header_size)
 
   defp parameter_set?(codec, nalu) do
-    nalu_type(codec, nalu) in Enum.map(codec.parameter_sets, & &1.nalu_type)
+    parameter_set_nalu_types = codec.parameter_sets |> Enum.map(& &1.nalu_type)
+    nalu_type(codec, nalu) in parameter_set_nalu_types
   end
 
   defp parameter_sets_as_parser_options(codec, nalus) do
-    Enum.map(codec.parameter_sets, fn %{option: option, nalu_type: type} ->
-      {option, nalus |> Enum.filter(&(nalu_type(codec, &1) == type)) |> Enum.uniq()}
+    codec.parameter_sets
+    |> Enum.map(fn %{option: option, nalu_type: type} ->
+      parameter_sets = nalus |> Enum.filter(&(nalu_type(codec, &1) == type)) |> Enum.uniq()
+      {option, parameter_sets}
     end)
   end
 
   defp update_parameter_sets(parser_options, fun) do
-    Enum.map(parser_options, fn {option, parameter_sets} ->
-      {option, Enum.map(parameter_sets, fun)}
+    parser_options
+    |> Enum.map(fn {option, parameter_sets} ->
+      {option, parameter_sets |> Enum.map(fun)}
     end)
   end
 
@@ -144,9 +148,10 @@ defmodule Membrane.H26x.UnusableNALusTest do
       test "a parameter set given in the options that cannot be parsed does not stop the stream",
            %{codec: codec, nalus: nalus, access_units: access_units} do
         all_unparsable = unparsable_parameter_sets_as_parser_options(codec, nalus)
-        each_kind_alone = Enum.map(all_unparsable, fn option -> [option] end)
+        each_kind_alone = all_unparsable |> Enum.map(fn option -> [option] end)
 
-        Enum.each([all_unparsable | each_kind_alone], fn parser_options ->
+        [all_unparsable | each_kind_alone]
+        |> Enum.each(fn parser_options ->
           {parsed, log} = with_log(fn -> parse(codec, nalus, parser_options) end)
 
           assert parsed == access_units
@@ -162,20 +167,18 @@ defmodule Membrane.H26x.UnusableNALusTest do
         access_units = parse(codec, other_nalus, parser_options)
         assert access_units != []
 
-        Enum.each(
-          [
-            {@start_code, <<>>},
-            {<<>>, @start_code},
-            {@short_start_code, @short_start_code}
-          ],
-          fn {prefix, suffix} ->
-            with_start_codes = update_parameter_sets(parser_options, &(prefix <> &1 <> suffix))
-            {parsed, log} = with_log(fn -> parse(codec, other_nalus, with_start_codes) end)
+        [
+          {@start_code, <<>>},
+          {<<>>, @start_code},
+          {@short_start_code, @short_start_code}
+        ]
+        |> Enum.each(fn {prefix, suffix} ->
+          with_start_codes = update_parameter_sets(parser_options, &(prefix <> &1 <> suffix))
+          {parsed, log} = with_log(fn -> parse(codec, other_nalus, with_start_codes) end)
 
-            assert parsed == access_units
-            assert log =~ "Removed an Annex B start code from a parameter set"
-          end
-        )
+          assert parsed == access_units
+          assert log =~ "Removed an Annex B start code from a parameter set"
+        end)
       end
 
       test "a parameter set in the stream that cannot be parsed does not cost an access unit",
@@ -190,7 +193,8 @@ defmodule Membrane.H26x.UnusableNALusTest do
 
         assert parsed == access_units
 
-        Enum.each(codec.parameter_sets, fn %{name: name} ->
+        codec.parameter_sets
+        |> Enum.each(fn %{name: name} ->
           assert log =~ "Failed to parse a #{name} NALu"
         end)
       end
