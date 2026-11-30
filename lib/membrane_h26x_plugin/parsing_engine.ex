@@ -201,7 +201,7 @@ defmodule Membrane.H26x.ParsingEngine do
 
     parameter_set_cache =
       ParameterSetCache.new(
-        Map.get(config, :repeat_parameter_sets) || false,
+        Map.get(config, :repeat_parameter_sets, false),
         output_stream_structure
       )
 
@@ -302,7 +302,7 @@ defmodule Membrane.H26x.ParsingEngine do
         nalu_parser: %{engine.nalu_parser | input_stream_structure: input_stream_structure}
     }
 
-    active_payloads = Enum.map(engine.parameter_set_cache.active, & &1.payload)
+    active_payloads = Enum.map(engine.parameter_set_cache.active_sets, & &1.payload)
     {events, prepend_parameter_sets(engine, parameter_sets -- active_payloads)}
   end
 
@@ -396,11 +396,11 @@ defmodule Membrane.H26x.ParsingEngine do
     {events, %{engine | parameter_set_cache: parameter_set_cache}}
   end
 
-  defp parameter_sets_events(_engine, %{active: active}, %{active: active}) do
+  defp parameter_sets_events(_engine, %{active_sets: active}, %{active_sets: active}) do
     []
   end
 
-  defp parameter_sets_events(engine, _old_cache, %{active: active}) do
+  defp parameter_sets_events(engine, _old_cache, %{active_sets: active}) do
     [
       parameter_sets: %{
         output_raw_stream_structure: output_raw_stream_structure(engine, active),

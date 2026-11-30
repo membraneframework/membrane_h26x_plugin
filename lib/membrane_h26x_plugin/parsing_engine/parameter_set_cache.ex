@@ -6,19 +6,24 @@ defmodule Membrane.H26x.ParsingEngine.ParameterSetCache do
   # parameter set redefined under an already used id replaces the cached one, so
   # the cache always holds only the currently active set per id, in the order in
   # which the ids first appeared.
+  #
+  # `take/2` returns the parameter sets to attach to the next output access unit:
+  # the ones put since the previous call, or all the active ones for a keyframe
+  # when the cache was created with `repeat_parameter_sets` set to `true`. None
+  # are returned when the output stream structure carries them out-of-band.
 
   alias Membrane.H26x.{NALu, ParsingEngine}
 
   @parameter_set_types [:vps, :sps, :pps]
 
   @enforce_keys [:repeat_parameter_sets, :out_of_band?]
-  defstruct @enforce_keys ++ [active: [], pending: []]
+  defstruct @enforce_keys ++ [active_sets: [], pending_sets: []]
 
   @type t :: %__MODULE__{
           repeat_parameter_sets: boolean(),
           out_of_band?: boolean(),
-          active: [NALu.t()],
-          pending: [NALu.t()]
+          active_sets: [NALu.t()],
+          pending_sets: [NALu.t()]
         }
 
   @spec new(boolean(), ParsingEngine.stream_structure()) :: t()
@@ -39,25 +44,24 @@ defmodule Membrane.H26x.ParsingEngine.ParameterSetCache do
     nalus
     |> Enum.filter(&parameter_set?/1)
     |> Enum.reduce(cache, fn new_ps, cache ->
-      %{cache | active: upsert(cache.active, new_ps), pending: upsert(cache.pending, new_ps)}
+      %{
+        cache
+        | active_sets: upsert(cache.active_sets, new_ps),
+          pending_sets: upsert(cache.pending_sets, new_ps)
+      }
     end)
   end
 
-  @doc """
-  Returns the parameter sets to attach to the next output access unit: the ones put since
-  the previous call, or all the active ones for a keyframe when repeating is enabled.
-  None are returned when the output stream structure carries them out-of-band.
-  """
   @spec take(t(), keyframe? :: boolean()) :: {[NALu.t()], t()}
   def take(cache, keyframe?) do
     parameter_sets =
       cond do
         cache.out_of_band? -> []
-        cache.repeat_parameter_sets and keyframe? -> cache.active
-        true -> cache.pending
+        cache.repeat_parameter_sets and keyframe? -> cache.active_sets
+        true -> cache.pending_sets
       end
 
-    {parameter_sets, %{cache | pending: []}}
+    {parameter_sets, %{cache | pending_sets: []}}
   end
 
   defp out_of_band?(:annexb) do
