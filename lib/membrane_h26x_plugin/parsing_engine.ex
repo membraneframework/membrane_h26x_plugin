@@ -456,7 +456,7 @@ defmodule Membrane.H26x.ParsingEngine do
           (ParameterSetCache.parameter_set?(nalu) or engine.damaged_slice_policy == :drop_nalu)
 
       if reject? do
-        Membrane.Logger.warning(
+        Membrane.Logger.debug(
           "Ignoring a #{nalu.type} NALu that cannot be parsed: #{inspect(nalu.payload)}"
         )
       end
