@@ -1,17 +1,19 @@
 defmodule Membrane.H26x.ParsingEngine.ParameterSetCache do
   @moduledoc false
 
-  # Tracks the parameter set NALus (VPS/SPS/PPS) of a stream, keyed by their type
-  # and id, and decides which of them should be attached to an access unit. A
-  # parameter set redefined under an already used id replaces the cached one, so
-  # the cache always holds only the currently active set per id. The sets are kept
-  # in the VPS, SPS, PPS order, so that none precedes the one it refers to, and
-  # within a type in the order in which the ids first appeared.
+  # Remembers the parameter sets (VPS/SPS/PPS) seen in the stream and decides
+  # which of them go into an access unit.
   #
-  # `take/2` returns the parameter sets to attach to the next output access unit:
-  # the ones put since the previous call, or all the active ones for a keyframe
-  # when the cache was created with `repeat_parameter_sets` set to `true`. None
-  # are returned when the output stream structure carries them out-of-band.
+  # There is one entry per type and id. When a parameter set shows up again
+  # under an id we already have, the new one replaces the old one. We keep
+  # them sorted as VPS, SPS, PPS, so that a parameter set never comes before
+  # the one it refers to.
+  #
+  # `take/2` returns the parameter sets for the next output access unit.
+  # Normally these are just the ones that arrived since the last call. With
+  # `repeat_parameter_sets` passed to `new/2`, a keyframe gets all of them.
+  # If the output stream structure carries the parameter sets out-of-band,
+  # we return nothing.
 
   alias Membrane.H26x.{NALu, ParsingEngine}
 
