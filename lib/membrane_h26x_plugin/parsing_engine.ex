@@ -7,10 +7,12 @@ defmodule Membrane.H26x.ParsingEngine do
   are returned interleaved with parameter set change notifications - see
   `t:event/0`. NALus that failed to parse are left out of their access units.
   Access units with no VCL NALu are dropped (their parameter sets are still
-  taken into account), and so are the ones with a VCL NALu that failed to parse
-  if `:damaged_slice_policy` is `:drop_access_unit`. Depending on the configured output
-  stream structure, the engine also repeats the active parameter sets on keyframes or strips them from
-  the access units altogether (for the structures carrying them out-of-band).
+  taken into account and attached to the next access unit), and so are the
+  ones with a VCL NALu that failed to parse if `:damaged_slice_policy` is
+  `:drop_access_unit`. Depending on the configuration, the engine also repeats
+  the active parameter sets on keyframes. For the output stream structures
+  carrying the parameter sets out-of-band, they are stripped from the access
+  units altogether and never attached.
   Codec-specific behaviour is selected via the `:codec` field of `t:config/0`.
   """
 
@@ -148,7 +150,6 @@ defmodule Membrane.H26x.ParsingEngine do
             input_alignment: input_alignment(),
             input_stream_structure: stream_structure(),
             output_stream_structure: stream_structure(),
-            repeat_parameter_sets: boolean(),
             damaged_slice_policy: damaged_slice_policy(),
             previous_buffer_timestamps: NALu.timestamps() | nil,
             pending_parameter_sets: [binary()],
@@ -167,7 +168,6 @@ defmodule Membrane.H26x.ParsingEngine do
     :input_alignment,
     :input_stream_structure,
     :output_stream_structure,
-    :repeat_parameter_sets,
     :damaged_slice_policy,
     :nalu_parser_mod,
     :au_splitter_mod,
@@ -210,18 +210,24 @@ defmodule Membrane.H26x.ParsingEngine do
         generate_best_effort_timestamps || %{}
       )
 
+    output_stream_structure = Map.get(config, :output_stream_structure) || input_stream_structure
+
+    parameter_set_cache =
+      ParameterSetCache.new(
+        Map.get(config, :repeat_parameter_sets, false),
+        output_stream_structure
+      )
+
     %__MODULE__{
       codec: codec,
       nalu_splitter: NALuSplitter.new(input_stream_structure),
       nalu_parser: NALuParser.new(input_stream_structure),
       au_splitter: AUSplitter.new(),
       au_timestamp_generator: au_timestamp_generator,
-      parameter_set_cache: ParameterSetCache.new(),
+      parameter_set_cache: parameter_set_cache,
       input_alignment: config.input_alignment,
       input_stream_structure: input_stream_structure,
-      output_stream_structure:
-        Map.get(config, :output_stream_structure) || input_stream_structure,
-      repeat_parameter_sets: Map.get(config, :repeat_parameter_sets, false),
+      output_stream_structure: output_stream_structure,
       damaged_slice_policy: Map.get(config, :damaged_slice_policy, :drop_nalu),
       nalu_parser_mod: nalu_parser_mod(config.codec),
       au_splitter_mod: au_splitter_mod(config.codec),
@@ -310,7 +316,7 @@ defmodule Membrane.H26x.ParsingEngine do
         nalu_parser: %{engine.nalu_parser | input_stream_structure: input_stream_structure}
     }
 
-    active_payloads = Enum.map(engine.parameter_set_cache, & &1.payload)
+    active_payloads = Enum.map(engine.parameter_set_cache.active_sets, & &1.payload)
     {events, prepend_parameter_sets(engine, parameter_sets -- active_payloads)}
   end
 
@@ -427,25 +433,39 @@ defmodule Membrane.H26x.ParsingEngine do
       Enum.flat_map_reduce(access_units, engine.parameter_set_cache, fn {nalus, timestamps},
                                                                         cache ->
         updated_cache = ParameterSetCache.put(cache, nalus)
+        parameter_sets_events = parameter_sets_events(engine, cache, updated_cache)
 
-        au_events =
-          if decodable?(engine, nalus),
-            do: [{:access_unit, build_access_unit(engine, nalus, timestamps, updated_cache)}],
-            else: []
+        {access_unit_events, updated_cache} =
+          access_unit_events(engine, nalus, timestamps, updated_cache)
 
-        if updated_cache == cache do
-          {au_events, cache}
-        else
-          parameter_sets = %{
-            output_raw_stream_structure: output_raw_stream_structure(engine, updated_cache),
-            active: updated_cache
-          }
-
-          {[{:parameter_sets, parameter_sets} | au_events], updated_cache}
-        end
+        {parameter_sets_events ++ access_unit_events, updated_cache}
       end)
 
     {events, %{engine | parameter_set_cache: parameter_set_cache}}
+  end
+
+  defp parameter_sets_events(_engine, %{active_sets: active}, %{active_sets: active}) do
+    []
+  end
+
+  defp parameter_sets_events(engine, _old_cache, %{active_sets: active}) do
+    [
+      parameter_sets: %{
+        output_raw_stream_structure: output_raw_stream_structure(engine, active),
+        active: active
+      }
+    ]
+  end
+
+  defp access_unit_events(engine, nalus, timestamps, cache) do
+    if decodable?(engine, nalus) do
+      keyframe? = keyframe?(engine.codec, nalus)
+      {parameter_sets, cache} = ParameterSetCache.take(cache, keyframe?)
+      access_unit = build_access_unit(engine, nalus, timestamps, keyframe?, parameter_sets)
+      {[access_unit: access_unit], cache}
+    else
+      {[], cache}
+    end
   end
 
   @spec reject_unparsable_nalus(t(), AUSplitter.access_unit()) :: AUSplitter.access_unit()
@@ -490,11 +510,13 @@ defmodule Membrane.H26x.ParsingEngine do
     {codec_tag, dcr_module(engine.codec).generate(parameter_sets, engine.output_stream_structure)}
   end
 
-  @spec build_access_unit(t(), AUSplitter.access_unit(), NALu.timestamps(), [NALu.t()]) ::
+  @spec build_access_unit(t(), AUSplitter.access_unit(), NALu.timestamps(), boolean(), [NALu.t()]) ::
           AccessUnit.t()
-  defp build_access_unit(engine, nalus, timestamps, active_parameter_sets) do
-    keyframe? = keyframe?(engine.codec, nalus)
-    nalus = finalize_access_unit_nalus(engine, nalus, keyframe?, active_parameter_sets)
+  defp build_access_unit(engine, nalus, timestamps, keyframe?, parameter_sets) do
+    nalus =
+      nalus
+      |> Enum.reject(&ParameterSetCache.parameter_set?/1)
+      |> attach_parameter_sets(parameter_sets)
 
     %AccessUnit{
       nalus: nalus,
@@ -505,33 +527,13 @@ defmodule Membrane.H26x.ParsingEngine do
     }
   end
 
-  @spec finalize_access_unit_nalus(t(), AUSplitter.access_unit(), boolean(), [NALu.t()]) ::
-          AUSplitter.access_unit()
-  defp finalize_access_unit_nalus(engine, nalus, keyframe?, active_parameter_sets) do
-    nalus = ParameterSetCache.reject_inactive(active_parameter_sets, nalus)
-
-    cond do
-      strip_parameter_sets?(engine) ->
-        Enum.reject(nalus, &ParameterSetCache.parameter_set?/1)
-
-      keyframe? ->
-        nalus = if engine.repeat_parameter_sets, do: active_parameter_sets ++ nalus, else: nalus
-        Enum.uniq_by(nalus, & &1.payload)
-
-      true ->
-        nalus
-    end
+  defp attach_parameter_sets([%NALu{type: :aud} = aud | nalus], parameter_sets) do
+    [aud | parameter_sets ++ nalus]
   end
 
-  defp strip_parameter_sets?(%{output_stream_structure: :annexb}), do: false
-
-  defp strip_parameter_sets?(engine) do
-    {codec_tag, _nalu_length_size} = engine.output_stream_structure
-    codec_tag in out_of_band_parameter_sets_codec_tags(engine.codec)
+  defp attach_parameter_sets(nalus, parameter_sets) do
+    parameter_sets ++ nalus
   end
-
-  defp out_of_band_parameter_sets_codec_tags(:h264), do: [:avc1]
-  defp out_of_band_parameter_sets_codec_tags(:h265), do: [:hvc1]
 
   @spec maybe_generate_timestamps([AUSplitter.access_unit()], boolean(), t()) ::
           {[{AUSplitter.access_unit(), NALu.timestamps()}], t()}
