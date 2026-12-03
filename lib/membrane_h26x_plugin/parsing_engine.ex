@@ -5,12 +5,14 @@ defmodule Membrane.H26x.ParsingEngine do
   Splits incoming payloads into NAL units, parses them and groups them into
   access units, optionally generating best-effort timestamps. The access units
   are returned interleaved with parameter set change notifications - see
-  `t:event/0`. Access units that are not decodable - containing NALus that
-  failed to parse or no VCL NALu - are dropped (their parameter sets are still
-  taken into account and attached to the next access unit). Depending on the
-  configuration, the engine also repeats the active parameter sets on keyframes.
-  For the output stream structures carrying the parameter sets out-of-band, they
-  are stripped from the access units altogether and never attached.
+  `t:event/0`. NALus that failed to parse are left out of their access units.
+  Access units with no VCL NALu are dropped (their parameter sets are still
+  taken into account and attached to the next access unit), and so are the
+  ones with a VCL NALu that failed to parse if `:damaged_slice_policy` is
+  `:drop_access_unit`. Depending on the configuration, the engine also repeats
+  the active parameter sets on keyframes. For the output stream structures
+  carrying the parameter sets out-of-band, they are stripped from the access
+  units altogether and never attached.
   Codec-specific behaviour is selected via the `:codec` field of `t:config/0`.
   """
 
@@ -100,6 +102,13 @@ defmodule Membrane.H26x.ParsingEngine do
   @type infer_dts_from_pts :: boolean()
 
   @typedoc """
+  Determines what to do when a VCL NALu fails to parse:
+  * `:drop_nalu` - drop just that NALu and return the rest of its access unit.
+  * `:drop_access_unit` - drop the whole access unit.
+  """
+  @type damaged_slice_policy :: :drop_nalu | :drop_access_unit
+
+  @typedoc """
   Configuration of the parsing engine:
   * `:codec` - the codec of the parsed stream, either `:h264` or `:h265`.
   * `:input_stream_structure` - see `t:input_stream_structure/0`.
@@ -117,6 +126,7 @@ defmodule Membrane.H26x.ParsingEngine do
   * `:generate_best_effort_timestamps` - see `t:generate_best_effort_timestamps/0`.
     Defaults to `false`.
   * `:infer_dts_from_pts` - see `t:infer_dts_from_pts/0`. Defaults to `false`.
+  * `:damaged_slice_policy` - see `t:damaged_slice_policy/0`. Defaults to `:drop_nalu`.
   """
   @type config :: %{
           :codec => codec(),
@@ -126,7 +136,8 @@ defmodule Membrane.H26x.ParsingEngine do
           optional(:repeat_parameter_sets) => boolean(),
           optional(:initial_parameter_sets) => [binary()],
           optional(:generate_best_effort_timestamps) => generate_best_effort_timestamps(),
-          optional(:infer_dts_from_pts) => infer_dts_from_pts()
+          optional(:infer_dts_from_pts) => infer_dts_from_pts(),
+          optional(:damaged_slice_policy) => damaged_slice_policy()
         }
 
   @opaque t :: %__MODULE__{
@@ -139,6 +150,7 @@ defmodule Membrane.H26x.ParsingEngine do
             input_alignment: input_alignment(),
             input_stream_structure: stream_structure(),
             output_stream_structure: stream_structure(),
+            damaged_slice_policy: damaged_slice_policy(),
             previous_buffer_timestamps: NALu.timestamps() | nil,
             pending_parameter_sets: [binary()],
             nalu_parser_mod: module(),
@@ -156,6 +168,7 @@ defmodule Membrane.H26x.ParsingEngine do
     :input_alignment,
     :input_stream_structure,
     :output_stream_structure,
+    :damaged_slice_policy,
     :nalu_parser_mod,
     :au_splitter_mod,
     :au_timestamp_generator_mod
@@ -215,6 +228,7 @@ defmodule Membrane.H26x.ParsingEngine do
       input_alignment: config.input_alignment,
       input_stream_structure: input_stream_structure,
       output_stream_structure: output_stream_structure,
+      damaged_slice_policy: Map.get(config, :damaged_slice_policy, :drop_nalu),
       nalu_parser_mod: nalu_parser_mod(config.codec),
       au_splitter_mod: au_splitter_mod(config.codec),
       au_timestamp_generator_mod: au_timestamp_generator_mod(config.codec)
@@ -323,10 +337,10 @@ defmodule Membrane.H26x.ParsingEngine do
     {pts, dts} = timestamps
 
     payload =
-      NALuParser.prefix_nalus_payloads(
-        engine.pending_parameter_sets,
-        engine.input_stream_structure
-      )
+      engine.pending_parameter_sets
+      |> Enum.map(&without_start_codes/1)
+      |> Enum.reject(&(&1 == <<>>))
+      |> NALuParser.prefix_nalus_payloads(engine.input_stream_structure)
       |> Utils.prepend_payload(payload)
 
     engine = %{
@@ -336,6 +350,38 @@ defmodule Membrane.H26x.ParsingEngine do
     }
 
     parse(engine, payload, timestamps, _flush? = false)
+  end
+
+  @spec without_start_codes(binary()) :: binary()
+  defp without_start_codes(parameter_set) do
+    case strip_start_codes(parameter_set) do
+      ^parameter_set ->
+        parameter_set
+
+      stripped ->
+        Membrane.Logger.warning(
+          "Removed an Annex B start code from a parameter set given to the parser"
+        )
+
+        stripped
+    end
+  end
+
+  @spec strip_start_codes(binary()) :: binary()
+  defp strip_start_codes(<<0, 0, 0, 1, rest::binary>>), do: strip_start_codes(rest)
+  defp strip_start_codes(<<0, 0, 1, rest::binary>>), do: strip_start_codes(rest)
+
+  defp strip_start_codes(parameter_set) do
+    cond do
+      String.ends_with?(parameter_set, <<0, 0, 0, 1>>) ->
+        strip_start_codes(binary_part(parameter_set, 0, byte_size(parameter_set) - 4))
+
+      String.ends_with?(parameter_set, <<0, 0, 1>>) ->
+        strip_start_codes(binary_part(parameter_set, 0, byte_size(parameter_set) - 3))
+
+      true ->
+        parameter_set
+    end
   end
 
   @doc """
@@ -371,6 +417,8 @@ defmodule Membrane.H26x.ParsingEngine do
         flush? or engine.input_alignment == :au,
         engine.au_splitter
       )
+
+    access_units = Enum.map(access_units, &reject_unparsable_nalus(engine, &1))
 
     engine = %{
       engine
@@ -418,6 +466,23 @@ defmodule Membrane.H26x.ParsingEngine do
     else
       {[], cache}
     end
+  end
+
+  @spec reject_unparsable_nalus(t(), AUSplitter.access_unit()) :: AUSplitter.access_unit()
+  defp reject_unparsable_nalus(engine, nalus) do
+    Enum.reject(nalus, fn nalu ->
+      reject? =
+        nalu.status == :error and
+          (ParameterSetCache.parameter_set?(nalu) or engine.damaged_slice_policy == :drop_nalu)
+
+      if reject? do
+        Membrane.Logger.debug(
+          "Ignoring a #{nalu.type} NALu that cannot be parsed: #{inspect(nalu.payload)}"
+        )
+      end
+
+      reject?
+    end)
   end
 
   @spec decodable?(t(), AUSplitter.access_unit()) :: boolean()
