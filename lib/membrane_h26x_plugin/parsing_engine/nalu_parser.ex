@@ -14,10 +14,10 @@ defmodule Membrane.H26x.ParsingEngine.NALuParser do
   @type nalu_type :: atom()
 
   @doc """
-  Splits an unprefixed NALu payload into its header and body binaries. Returns
-  `:error` when the payload is too short to hold a header.
+  Splits an unprefixed NALu payload into its header and body binaries.
   """
-  @callback get_nalu_header_and_body(binary()) :: {binary(), binary()} | :error
+  @callback get_nalu_header_and_body(binary()) ::
+              {:ok, {binary(), binary()}} | {:error, :too_short}
 
   @doc """
   Parses the NALu header binary into its fields, returning them with the updated scheme parser state.
@@ -83,10 +83,10 @@ defmodule Membrane.H26x.ParsingEngine.NALuParser do
       ) do
     Enum.flat_map_reduce(nalus_payloads, state, fn nalu_payload, state ->
       case parse_nalu(module, nalu_payload, timestamps, payload_prefixed?, state) do
-        {%NALu{} = nalu, state} ->
+        {:ok, {nalu, state}} ->
           {[nalu], state}
 
-        :too_short ->
+        {:error, :too_short} ->
           {[], maybe_log_too_short_nalu(nalu_payload, state)}
       end
     end)
@@ -107,7 +107,7 @@ defmodule Membrane.H26x.ParsingEngine.NALuParser do
   end
 
   @spec parse_nalu(module(), binary(), NALu.timestamps(), boolean(), t()) ::
-          {NALu.t(), t()} | :too_short
+          {:ok, {NALu.t(), t()}} | {:error, :too_short}
   defp parse_nalu(module, nalu_payload, timestamps, payload_prefixed?, state) do
     {prefix, unprefixed_nalu_payload} =
       if payload_prefixed? do
@@ -117,7 +117,7 @@ defmodule Membrane.H26x.ParsingEngine.NALuParser do
       end
 
     case module.get_nalu_header_and_body(unprefixed_nalu_payload) do
-      {nalu_header, nalu_body} ->
+      {:ok, {nalu_header, nalu_body}} ->
         do_parse_nalu(
           module,
           {nalu_header, nalu_body},
@@ -126,8 +126,8 @@ defmodule Membrane.H26x.ParsingEngine.NALuParser do
           state
         )
 
-      :error ->
-        :too_short
+      {:error, :too_short} ->
+        {:error, :too_short}
     end
   end
 
@@ -163,7 +163,7 @@ defmodule Membrane.H26x.ParsingEngine.NALuParser do
 
     state = %{state | scheme_parser_state: scheme_parser_state}
 
-    {nalu, state}
+    {:ok, {nalu, state}}
   end
 
   @doc """
@@ -231,9 +231,9 @@ defmodule Membrane.H264.NALuParser do
 
   @impl true
   def get_nalu_header_and_body(<<nalu_header::binary-size(1), nalu_body::binary>>),
-    do: {nalu_header, nalu_body}
+    do: {:ok, {nalu_header, nalu_body}}
 
-  def get_nalu_header_and_body(_too_short), do: :error
+  def get_nalu_header_and_body(_too_short), do: {:error, :too_short}
 
   @impl true
   def parse_nalu_header(nalu_header, state) do
@@ -294,9 +294,9 @@ defmodule Membrane.H265.NALuParser do
 
   @impl true
   def get_nalu_header_and_body(<<nalu_header::binary-size(2), nalu_body::binary>>),
-    do: {nalu_header, nalu_body}
+    do: {:ok, {nalu_header, nalu_body}}
 
-  def get_nalu_header_and_body(_too_short), do: :error
+  def get_nalu_header_and_body(_too_short), do: {:error, :too_short}
 
   @impl true
   def parse_nalu_header(nalu_header, state) do
