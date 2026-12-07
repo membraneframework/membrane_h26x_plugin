@@ -92,8 +92,8 @@ defmodule Membrane.H26x.UnusableNALusTest do
     end
   end
 
-  defp parse_generating_timestamps(codec, nalus) do
-    parser_options = [generate_best_effort_timestamps: %{framerate: {30, 1}}]
+  defp parse_generating_timestamps(codec, nalus, parser_options \\ []) do
+    parser_options = [generate_best_effort_timestamps: %{framerate: {30, 1}}] ++ parser_options
     parse_buffers(codec, @bytestream, nalu_buffers(nalus), parser_options)
   end
 
@@ -272,6 +272,31 @@ defmodule Membrane.H26x.UnusableNALusTest do
         {parsed, _log} = with_log(fn -> parse_generating_timestamps(codec, damaged) end)
 
         assert timestamps(parsed) == codec |> parse_generating_timestamps(nalus) |> timestamps()
+      end
+
+      test "timestamps are generated for a stream that lost its first access unit " <>
+             "to a slice that cannot be parsed",
+           %{codec: codec, nalus: nalus} do
+        [first_slice | _other_slices] = slice_indexes(codec, nalus)
+        damaged = List.update_at(nalus, first_slice, &header_only(codec, &1))
+        without_first_picture = List.delete_at(nalus, first_slice)
+
+        expected_timestamps =
+          codec
+          |> parse_generating_timestamps(without_first_picture, skip_until_keyframe: false)
+          |> timestamps()
+
+        assert Enum.count(expected_timestamps) == Enum.count(slice_indexes(codec, nalus)) - 1
+
+        [:drop_nalu, :drop_access_unit]
+        |> Enum.each(fn policy ->
+          parser_options = [skip_until_keyframe: false, damaged_slice_policy: policy]
+
+          {parsed, _log} =
+            with_log(fn -> parse_generating_timestamps(codec, damaged, parser_options) end)
+
+          assert timestamps(parsed) == expected_timestamps
+        end)
       end
 
       test "a slice of the first access unit that cannot be parsed " <>
