@@ -8,10 +8,13 @@ defmodule Membrane.H26x.UnusableNALusTest do
   import Membrane.ChildrenSpec
   import Membrane.Testing.Assertions
 
+  alias Membrane.Buffer
   alias Membrane.Testing
 
   @start_code <<0, 0, 0, 1>>
   @short_start_code <<0, 0, 1>>
+  @bytestream %Membrane.RemoteStream{}
+  @slices_per_picture 3
 
   @codecs [
     %{
@@ -59,30 +62,53 @@ defmodule Membrane.H26x.UnusableNALusTest do
   end
 
   defp parse(codec, nalus, parser_options \\ []) do
+    codec
+    |> parse_buffers(codec.stream_format, nalu_buffers(nalus), parser_options)
+    |> Enum.map(& &1.payload)
+  end
+
+  defp nalu_buffers(nalus), do: nalus |> Enum.map(&%Buffer{payload: @start_code <> &1})
+
+  defp parse_buffers(codec, stream_format, buffers, parser_options) do
     pipeline =
       Testing.Pipeline.start_link_supervised!(
         spec:
-          child(:source, %Testing.Source{
-            output: nalus |> Enum.map(&(@start_code <> &1)),
-            stream_format: codec.stream_format
-          })
+          child(:source, %Testing.Source{output: buffers, stream_format: stream_format})
           |> child(:parser, struct!(codec.parser, parser_options))
           |> child(:sink, Testing.Sink)
       )
 
     assert_end_of_stream(pipeline, :sink, :input, 5_000)
     Testing.Pipeline.terminate(pipeline)
-    received_access_units(pipeline)
+    received_buffers(pipeline)
   end
 
-  defp received_access_units(pipeline, acc \\ []) do
+  defp received_buffers(pipeline, acc \\ []) do
     receive do
       {Testing.Pipeline, ^pipeline, {:handle_child_notification, {{:buffer, buffer}, :sink}}} ->
-        received_access_units(pipeline, [buffer.payload | acc])
+        received_buffers(pipeline, [buffer | acc])
     after
       0 -> Enum.reverse(acc)
     end
   end
+
+  defp parse_generating_timestamps(codec, nalus) do
+    parser_options = [generate_best_effort_timestamps: %{framerate: {30, 1}}]
+    parse_buffers(codec, @bytestream, nalu_buffers(nalus), parser_options)
+  end
+
+  defp parse_inferring_dts(codec, nalus, pts_of_pictures) do
+    buffers =
+      nalus
+      |> nalu_buffers()
+      |> Enum.zip_with(picture_indexes(codec, nalus), fn buffer, picture_index ->
+        %{buffer | pts: Enum.at(pts_of_pictures, picture_index)}
+      end)
+
+    parse_buffers(codec, codec.stream_format, buffers, infer_dts_from_pts: true)
+  end
+
+  defp timestamps(buffers), do: buffers |> Enum.map(&{&1.pts, &1.dts})
 
   defp header_only(codec, nalu), do: binary_part(nalu, 0, codec.nalu_header_size)
 
@@ -124,11 +150,28 @@ defmodule Membrane.H26x.UnusableNALusTest do
     |> Enum.map(fn {_nalu, index} -> index end)
   end
 
-  defp damage_second_slice_of_second_picture(codec) do
+  defp picture_indexes(codec, nalus) do
+    slice_indexes = slice_indexes(codec, nalus)
+
+    nalus
+    |> Enum.with_index()
+    |> Enum.map(fn {_nalu, index} ->
+      slices_before = slice_indexes |> Enum.count(&(&1 < index))
+      div(slices_before, @slices_per_picture)
+    end)
+  end
+
+  defp damage_second_slice_of_first_picture(codec), do: damage_second_slice(codec, 0)
+  defp damage_second_slice_of_second_picture(codec), do: damage_second_slice(codec, 1)
+
+  defp damage_second_slice(codec, picture_index) do
     nalus = nalus(codec.stream_with_three_slices_per_picture)
 
-    [_first_picture, [_first_slice, second_slice, _third_slice] | _other_pictures] =
-      codec |> slice_indexes(nalus) |> Enum.chunk_every(3)
+    [_first_slice, second_slice, _third_slice] =
+      codec
+      |> slice_indexes(nalus)
+      |> Enum.chunk_every(@slices_per_picture)
+      |> Enum.at(picture_index)
 
     damaged = List.update_at(nalus, second_slice, &header_only(codec, &1))
     %{nalus: nalus, damaged_slice_index: second_slice, damaged: damaged}
@@ -221,6 +264,29 @@ defmodule Membrane.H26x.UnusableNALusTest do
         [first_picture, _second_picture | other_pictures] = parse(codec, nalus)
         assert parsed == [first_picture | other_pictures]
         assert log =~ "Dropping an access unit containing NALus that failed to parse"
+      end
+
+      test "a slice of the first access unit that cannot be parsed " <>
+             "does not change the generated timestamps",
+           %{codec: codec} do
+        %{nalus: nalus, damaged: damaged} = damage_second_slice_of_first_picture(codec)
+
+        {parsed, _log} = with_log(fn -> parse_generating_timestamps(codec, damaged) end)
+
+        assert timestamps(parsed) == codec |> parse_generating_timestamps(nalus) |> timestamps()
+      end
+
+      test "a slice of the first access unit that cannot be parsed " <>
+             "does not change the DTS inferred from PTS",
+           %{codec: codec} do
+        %{nalus: nalus, damaged: damaged} = damage_second_slice_of_first_picture(codec)
+        pts_of_pictures = codec |> parse_generating_timestamps(nalus) |> Enum.map(& &1.pts)
+
+        {parsed, _log} =
+          with_log(fn -> parse_inferring_dts(codec, damaged, pts_of_pictures) end)
+
+        assert timestamps(parsed) ==
+                 codec |> parse_inferring_dts(nalus, pts_of_pictures) |> timestamps()
       end
 
       test "a NAL unit too short to hold a header is ignored",
