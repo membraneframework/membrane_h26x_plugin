@@ -612,8 +612,8 @@ defmodule Membrane.H265.AUTimestampGenerator do
       if vcl_nalu.parsed_fields.nal_unit_type in 16..20 do
         {0, 0}
       else
-        {state.prev_pic_order_cnt_msb,
-         state.prev_pic_first_vcl_nalu.parsed_fields.pic_order_cnt_lsb}
+        previous_vcl_nalu = previous_vcl_nalu(state, vcl_nalu)
+        {state.prev_pic_order_cnt_msb, previous_vcl_nalu.parsed_fields.pic_order_cnt_lsb}
       end
 
     pic_order_cnt_lsb = vcl_nalu.parsed_fields.pic_order_cnt_lsb
@@ -647,4 +647,9 @@ defmodule Membrane.H265.AUTimestampGenerator do
          prev_pic_first_vcl_nalu: prev_pic_first_vcl_nalu
      }}
   end
+
+  defp previous_vcl_nalu(%{prev_pic_first_vcl_nalu: nil}, vcl_nalu), do: vcl_nalu
+
+  defp previous_vcl_nalu(%{prev_pic_first_vcl_nalu: previous_vcl_nalu}, _vcl_nalu),
+    do: previous_vcl_nalu
 end
