@@ -40,6 +40,33 @@ defmodule Membrane.H264.InputAlignmentsTest do
     Pipeline.terminate(pid)
   end
 
+  test "if each access unit gets the timestamps of its own buffer for :bytestream input alignment" do
+    binary = File.read!(@h264_input_file)
+    input_buffers = prepare_h264_buffers(binary, :au)
+
+    {:ok, _supervisor_pid, pid} =
+      Pipeline.start_supervised(
+        spec: [
+          child(:source, %TestSource{alignment: :bytestream})
+          |> child(:parser, Parser)
+          |> child(:sink, Sink)
+        ]
+      )
+
+    assert_sink_playing(pid, :sink)
+    send_buffers_actions = for buffer <- input_buffers, do: {:buffer, {:output, buffer}}
+    Pipeline.notify_child(pid, :source, send_buffers_actions ++ [end_of_stream: :output])
+
+    Enum.each(input_buffers, fn buf ->
+      payload = buf.payload
+      pts = buf.pts
+      dts = buf.dts
+      assert_sink_buffer(pid, :sink, %Buffer{payload: ^payload, pts: ^pts, dts: ^dts})
+    end)
+
+    Pipeline.terminate(pid)
+  end
+
   test "if the pts and dts are rewritten properly for :nalu input alignment" do
     binary = File.read!(@h264_input_file)
     alignment = :nalu
