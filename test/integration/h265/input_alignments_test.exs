@@ -12,6 +12,7 @@ defmodule Membrane.H265.InputAlignmentsTest do
   alias Membrane.Testing.{Pipeline, Sink}
 
   @h265_input_file "test/fixtures/h265/input-8-2K.h265"
+  @h265_single_slice_input_file "test/fixtures/h265/input-10-1920x1080.h265"
 
   test "if the pts and dts are set to nil for :bytestream input alignment" do
     binary = File.read!(@h265_input_file)
@@ -36,6 +37,33 @@ defmodule Membrane.H265.InputAlignmentsTest do
     Enum.each(output_buffers, fn buf ->
       payload = buf.payload
       assert_sink_buffer(pid, :sink, %Buffer{payload: ^payload, pts: nil, dts: nil})
+    end)
+
+    Pipeline.terminate(pid)
+  end
+
+  test "if each access unit gets the timestamps of its own buffer for :bytestream input alignment" do
+    binary = File.read!(@h265_single_slice_input_file)
+    input_buffers = prepare_h265_buffers(binary, :au)
+
+    pid =
+      Pipeline.start_supervised!(
+        spec: [
+          child(:source, %TestSource{alignment: :bytestream, codec: :H265})
+          |> child(:parser, Parser)
+          |> child(:sink, Sink)
+        ]
+      )
+
+    assert_sink_playing(pid, :sink)
+    send_buffers_actions = for buffer <- input_buffers, do: {:buffer, {:output, buffer}}
+    Pipeline.notify_child(pid, :source, send_buffers_actions ++ [end_of_stream: :output])
+
+    Enum.each(input_buffers, fn buf ->
+      payload = buf.payload
+      pts = buf.pts
+      dts = buf.dts
+      assert_sink_buffer(pid, :sink, %Buffer{payload: ^payload, pts: ^pts, dts: ^dts})
     end)
 
     Pipeline.terminate(pid)
