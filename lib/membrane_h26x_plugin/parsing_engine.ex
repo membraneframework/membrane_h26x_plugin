@@ -151,7 +151,7 @@ defmodule Membrane.H26x.ParsingEngine do
             input_stream_structure: stream_structure(),
             output_stream_structure: stream_structure(),
             damaged_slice_policy: damaged_slice_policy(),
-            previous_buffer_timestamps: NALu.timestamps() | nil,
+            unparsed_timestamps: NALu.timestamps(),
             pending_parameter_sets: [binary()],
             nalu_parser_mod: module(),
             au_splitter_mod: module(),
@@ -173,7 +173,7 @@ defmodule Membrane.H26x.ParsingEngine do
     :au_splitter_mod,
     :au_timestamp_generator_mod
   ]
-  defstruct @enforce_keys ++ [previous_buffer_timestamps: nil, pending_parameter_sets: []]
+  defstruct @enforce_keys ++ [unparsed_timestamps: {nil, nil}, pending_parameter_sets: []]
 
   @doc """
   Creates a parser for the given input stream structure and alignment.
@@ -334,8 +334,6 @@ defmodule Membrane.H26x.ParsingEngine do
   """
   @spec push(t(), binary(), NALu.timestamps()) :: {[event()], t()}
   def push(engine, payload, timestamps \\ {nil, nil}) do
-    {pts, dts} = timestamps
-
     payload =
       NALuParser.prefix_nalus_payloads(
         engine.pending_parameter_sets,
@@ -343,12 +341,7 @@ defmodule Membrane.H26x.ParsingEngine do
       )
       |> Utils.prepend_payload(payload)
 
-    engine = %{
-      engine
-      | pending_parameter_sets: [],
-        previous_buffer_timestamps: {pts || dts, dts || pts}
-    }
-
+    engine = %{engine | pending_parameter_sets: []}
     parse(engine, payload, timestamps, _flush? = false)
   end
 
@@ -358,11 +351,18 @@ defmodule Membrane.H26x.ParsingEngine do
   """
   @spec flush(t()) :: {[event()], t()}
   def flush(engine) do
-    parse(engine, <<>>, engine.previous_buffer_timestamps || {nil, nil}, _flush? = true)
+    parse(engine, <<>>, {nil, nil}, _flush? = true)
   end
 
   @spec parse(t(), binary(), NALu.timestamps(), boolean()) :: {[event()], t()}
   defp parse(engine, payload, timestamps, flush?) do
+    first_timestamps =
+      if engine.nalu_splitter.unparsed_payload == <<>> do
+        timestamps
+      else
+        engine.unparsed_timestamps
+      end
+
     {nalus_payloads, nalu_splitter} =
       NALuSplitter.split(
         payload,
@@ -370,13 +370,27 @@ defmodule Membrane.H26x.ParsingEngine do
         engine.nalu_splitter
       )
 
-    {nalus, nalu_parser} =
+    {first_payload, rest_payloads} = Enum.split(nalus_payloads, 1)
+
+    {first_nalu, nalu_parser} =
       NALuParser.parse_nalus(
         engine.nalu_parser_mod,
-        nalus_payloads,
-        timestamps,
+        first_payload,
+        first_timestamps,
         engine.nalu_parser
       )
+
+    {rest_nalus, nalu_parser} =
+      NALuParser.parse_nalus(engine.nalu_parser_mod, rest_payloads, timestamps, nalu_parser)
+
+    nalus = first_nalu ++ rest_nalus
+
+    unparsed_timestamps =
+      if nalus_payloads == [] do
+        first_timestamps
+      else
+        timestamps
+      end
 
     {access_units, au_splitter} =
       AUSplitter.split(
@@ -392,7 +406,8 @@ defmodule Membrane.H26x.ParsingEngine do
       engine
       | nalu_splitter: nalu_splitter,
         nalu_parser: nalu_parser,
-        au_splitter: au_splitter
+        au_splitter: au_splitter,
+        unparsed_timestamps: unparsed_timestamps
     }
 
     {access_units, engine} = maybe_generate_timestamps(access_units, flush?, engine)

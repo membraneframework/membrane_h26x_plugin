@@ -24,7 +24,8 @@ defmodule Membrane.H264.Parser do
   The distinction between input alignments was introduced to eliminate the redundant operations and to provide a reliable way
   for rewriting of timestamps:
   * for the `:bytestream` input alignment:
-    * if option `:framerate` is set to nil, the output buffers have their `:pts` and `:dts` set to nil
+    * if option `:framerate` is set to nil, the output buffers have their `:pts` and `:dts` set to `:pts` and `:dts` of the
+     input buffer that was holding the beginning of the first NAL unit making up given access unit
     * if framerate is specified, `:pts` and `:dts` will be generated automatically, based on that framerate, starting from 0
      This may only be used with H264 profiles `:baseline` and `:constrained_baseline`, where `PTS==DTS`.
   * for the `:nalu` input alignment, the output buffers have their `:pts` and `:dts` set to `:pts` and `:dts` of the
